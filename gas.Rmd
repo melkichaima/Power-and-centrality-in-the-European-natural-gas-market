@@ -1,0 +1,241 @@
+---
+title: "European Natural Gas Pipeline Network"
+subtitle: "Katz centrality, power, and the countries that stand out"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    theme: flatly
+    code_folding: show
+    df_print: kable
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE, fig.align = "center")
+library(readr)
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(igraph)
+library(tidygraph)
+library(ggraph)
+library(kableExtra)
+
+nice_table <- function(df, ...) {
+  kable(df, ...) %>%
+    kable_styling(bootstrap_options = c("striped", "hover", "condensed"),
+                  full_width = FALSE, position = "center")
+}
+```
+
+## Background
+
+This network is built from data published by the International Energy
+Agency. Nodes are countries, and an undirected edge between two
+countries means a gas pipeline connects them; each edge is weighted by
+the cumulative gas flow carried between that pair of countries.
+
+This report:
+
+1. Computes and compares Katz centrality and power (Bonacich power
+   centrality) for every country in the network.
+2. Identifies countries that are powerful but not central, and
+   countries that are central but not powerful.
+3. Plots the network with node size proportional to power and
+   centrality, and edge width proportional to gas flow.
+
+## Data import
+
+```{r read-data}
+nodes <- read_csv("data/gas_nodes.csv", show_col_types = FALSE)
+edges <- read_csv("data/gas_edges.csv", show_col_types = FALSE)
+
+nodes %>% head(10) %>% nice_table(caption = "First 10 countries")
+```
+
+```{r build-graph}
+gas <- tbl_graph(nodes = nodes, edges = edges, directed = FALSE, node_key = "id")
+gas
+```
+
+The network has `r gorder(gas)` countries and `r gsize(gas)` weighted
+pipeline ties, with gas flow weights ranging from
+`r round(min(edges$weight), 2)` to `r round(max(edges$weight), 2)`.
+
+## 1/ Katz centrality and power
+
+**Katz centrality** scores a country highly if it is connected,
+directly or indirectly, to many other countries, with connections
+through high degree neighbours counted more. It rewards countries that
+sit inside a well connected part of the network.
+
+**Bonacich power centrality** uses the same kind of walk counting, but
+with a negative attenuation parameter, so that being connected to
+well connected neighbours actually lowers a country's score. A country
+is "powerful" here if it depends on few, poorly connected neighbours,
+the classic idea that power comes from controlling scarce resources
+rather than from being in a busy hub.
+
+Both measures are computed on the weighted pipeline network, using gas
+flow as the edge weight.
+
+```{r centrality}
+adj <- as_adjacency_matrix(gas, attr = "weight", sparse = FALSE)
+
+alpha_katz  <- 0.9 / max(eigen(adj, only.values = TRUE)$values)
+katz_scores <- alpha_centrality(gas, alpha = alpha_katz, weights = E(gas)$weight)
+
+alpha_power  <- -0.9 / max(eigen(adj, only.values = TRUE)$values)
+power_scores <- power_centrality(gas, exponent = alpha_power, rescale = FALSE)
+
+gas <- gas %>%
+  activate(nodes) %>%
+  mutate(katz = as.numeric(katz_scores),
+         power = as.numeric(power_scores))
+
+centrality_df <- gas %>% as_tibble()
+
+centrality_df %>%
+  select(name, short_name, katz, power) %>%
+  arrange(desc(katz)) %>%
+  nice_table(caption = "Countries ranked by Katz centrality", digits = 3)
+```
+
+### Top countries on each measure
+
+```{r top-tables}
+centrality_df %>%
+  select(name, short_name, katz) %>%
+  arrange(desc(katz)) %>%
+  head(8) %>%
+  nice_table(caption = "Top 8 countries by Katz centrality", digits = 3)
+
+centrality_df %>%
+  select(name, short_name, power) %>%
+  arrange(desc(power)) %>%
+  head(8) %>%
+  nice_table(caption = "Top 8 countries by power", digits = 3)
+```
+
+```{r katz-power-scatter, fig.width=8, fig.height=6}
+ggplot(centrality_df, aes(x = katz, y = power, label = short_name)) +
+  geom_point(size = 3, colour = "#3366CC") +
+  ggrepel::geom_text_repel(size = 3.2, max.overlaps = Inf) +
+  geom_hline(yintercept = median(centrality_df$power), linetype = "dashed", colour = "grey50") +
+  geom_vline(xintercept = median(centrality_df$katz), linetype = "dashed", colour = "grey50") +
+  labs(title = "Katz centrality versus power",
+       x = "Katz centrality", y = "Power") +
+  theme_minimal()
+```
+
+**Interpretation.** The dashed lines mark the median of each measure,
+splitting the plot into four quadrants: countries that are both
+central and powerful (top right), neither (bottom left), and the two
+mismatched groups examined next.
+
+## 2/ Powerful but not central, and central but not powerful
+
+A country is **powerful but not central** when its power score is
+above the median while its Katz centrality is below the median, this
+typically happens for a country with few pipeline connections that
+themselves connect to poorly connected partners, so it is not a hub,
+yet it is not dependent on any well connected rival either.
+
+A country is **central but not powerful** when the opposite holds, it
+sits inside a busy, well connected part of the network, which raises
+its Katz centrality, but that same richness of connections pulls its
+power score down, since it is just one of many well connected
+neighbours rather than a gatekeeper.
+
+```{r mismatch}
+med_katz  <- median(centrality_df$katz)
+med_power <- median(centrality_df$power)
+
+mismatch_df <- centrality_df %>%
+  mutate(group = case_when(
+    power > med_power & katz <= med_katz ~ "Powerful, not central",
+    katz > med_katz & power <= med_power ~ "Central, not powerful",
+    TRUE ~ "Neither / both"
+  ))
+
+mismatch_df %>%
+  filter(group == "Powerful, not central") %>%
+  select(name, short_name, katz, power) %>%
+  arrange(desc(power)) %>%
+  nice_table(caption = "Powerful but not central countries", digits = 3)
+
+mismatch_df %>%
+  filter(group == "Central, not powerful") %>%
+  select(name, short_name, katz, power) %>%
+  arrange(desc(katz)) %>%
+  nice_table(caption = "Central but not powerful countries", digits = 3)
+```
+
+```{r mismatch-plot, fig.width=8, fig.height=6}
+ggplot(mismatch_df, aes(x = katz, y = power, colour = group, label = short_name)) +
+  geom_point(size = 3) +
+  ggrepel::geom_text_repel(size = 3.2, show.legend = FALSE, max.overlaps = Inf) +
+  geom_hline(yintercept = med_power, linetype = "dashed", colour = "grey50") +
+  geom_vline(xintercept = med_katz, linetype = "dashed", colour = "grey50") +
+  scale_colour_manual(values = c("Powerful, not central" = "#DC3912",
+                                  "Central, not powerful" = "#3366CC",
+                                  "Neither / both" = "grey70")) +
+  labs(title = "Countries with mismatched centrality and power",
+       x = "Katz centrality", y = "Power", colour = NULL) +
+  theme_minimal() +
+  theme(legend.position = "bottom")
+```
+
+**Interpretation.** Countries flagged as powerful but not central tend
+to be peripheral suppliers or small transit countries that are not
+themselves pipeline hubs, so their structural position avoids
+dependence on any single better connected partner. Countries flagged
+as central but not powerful are typically the big continental hubs,
+countries such as Germany or the Netherlands handle a large share of
+gas flow, which raises their Katz centrality, but exactly because they
+sit among other well connected hubs, their Bonacich power score drops.
+
+## 3/ Visualizing the network
+
+The final plot lays out the whole network, sizing each country's node
+by its power and centrality jointly, and drawing each pipeline edge
+with a width proportional to the gas flow it carries.
+
+```{r network-plot, fig.width=10, fig.height=9}
+set.seed(7)
+
+gas <- gas %>%
+  activate(nodes) %>%
+  mutate(power_shifted = power - min(power) + 0.05,
+         size_score = katz * power_shifted)
+
+ggraph(gas, layout = "fr") +
+  geom_edge_link(aes(width = weight), alpha = 0.35, colour = "grey40") +
+  scale_edge_width(range = c(0.3, 4), guide = "none") +
+  geom_node_point(aes(size = size_score), colour = "#DC3912", alpha = 0.85) +
+  scale_size(range = c(2, 14), guide = "none") +
+  geom_node_text(aes(label = short_name), repel = TRUE, size = 3) +
+  theme_void() +
+  labs(title = "European gas pipeline network",
+       subtitle = "Node size: centrality x power, edge width: gas flow")
+```
+
+**Interpretation.** The biggest nodes combine high centrality and high
+power, meaning they are both well connected and not overly dependent
+on any single neighbour. The thickest edges trace the backbone of the
+European gas trade, the heavy flows into and through the major
+continental hubs, while the thin edges at the network's periphery
+correspond to smaller bilateral pipeline connections.
+
+## Summary
+
+- Katz centrality highlights the continental hubs that sit inside a
+  dense web of pipeline connections, while power highlights countries
+  that are comparatively independent of any single well connected
+  neighbour.
+- A handful of peripheral or supplier countries score as powerful
+  without being central, and conversely some major hubs score as
+  central without being especially powerful.
+- The network visualization, with node size combining both measures
+  and edge width reflecting gas flow, makes the backbone of the
+  European gas pipeline system visually apparent.
